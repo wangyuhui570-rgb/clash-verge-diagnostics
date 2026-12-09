@@ -1,0 +1,8 @@
+{
+  "productName": "Clash Verge Diagnostics",
+  "bundle": { "createUpdaterArtifacts": false },
+  "plugins": {
+    "updater": { "endpoints": [] },
+    "deep-link": { "desktop": { "schemes": ["clash-verge-diagnostics"] } }
+  }
+}

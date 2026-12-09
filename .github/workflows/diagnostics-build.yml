@@ -1,0 +1,66 @@
+name: Diagnostics desktop build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostics-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HUSKY: '0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bundles: dmg
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          run_install: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: pnpm
+      - name: Install project Rust toolchain
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+      - name: Install fixed dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Test
+        run: |
+          pnpm typecheck
+          pnpm test
+      - name: Prepare platform resources
+        run: pnpm prebuild ${{ matrix.target }}
+      - name: Build test installer; no updater or signing keys
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config build-support/diagnostics.tauri.json
+      - name: Upload test installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
