@@ -1,5 +1,5 @@
-import os
 import importlib.util
+import os
 from pathlib import Path
 import random
 import shutil
@@ -10,17 +10,38 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("delta.py")
-OPENSSL = os.environ.get("OPENSSL") or shutil.which("openssl")
+HAS_CRYPTO = bool(importlib.util.find_spec("cryptography"))
 
 
-@unittest.skipUnless(OPENSSL, "OpenSSL 3 is required")
+def available_openssl():
+    path = os.environ.get("OPENSSL") or shutil.which("openssl")
+    if path:
+        try:
+            version = subprocess.check_output([path, "version"], text=True, timeout=10)
+            if version.startswith("OpenSSL ") and int(version.split()[1].split(".")[0]) >= 3:
+                return path
+        except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+            pass
+    return None
+
+
+OPENSSL = available_openssl()
+
+
+def create_key_pair(key, pub):
+    if HAS_CRYPTO:
+        from cryptography.hazmat.primitives import serialization as s
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        private = Ed25519PrivateKey.generate()
+        key.write_bytes(private.private_bytes(s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncryption()))
+        pub.write_bytes(private.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo))
+        return
+    subprocess.run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
+    subprocess.run([OPENSSL, "pkey", "-in", key, "-pubout", "-out", pub], check=True)
+
+
+@unittest.skipUnless(HAS_CRYPTO or OPENSSL, "cryptography or OpenSSL 3+ is required")
 class DeltaTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        version = subprocess.check_output([OPENSSL, "version"], text=True)
-        if not version.startswith("OpenSSL ") or int(version.split()[1].split(".")[0]) < 3:
-            raise unittest.SkipTest("OpenSSL 3 is required")
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -28,23 +49,28 @@ class DeltaTests(unittest.TestCase):
         self.key, self.pub, self.patch, self.base, self.target, self.restored = [
             root / p for p in ("key.pem", "pub.pem", "update.cvdelta", "old.exe", "next.exe", "restored.exe")
         ]
-        subprocess.run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-out", self.key], check=True)
-        subprocess.run([OPENSSL, "pkey", "-in", self.key, "-pubout", "-out", self.pub], check=True)
+        create_key_pair(self.key, self.pub)
         data = random.Random(34).randbytes(2 * 1024 * 1024)
         self.base.write_bytes(data)
         self.target.write_bytes(data[:870000] + b"42 changed bytes" * 2 + data[870001:])
 
-    def cmd(self, operation, *flags):
-        return subprocess.run([sys.executable, SCRIPT, "--openssl", OPENSSL, operation,
-                               "--base", self.base, *flags], capture_output=True, text=True)
+    def cmd(self, operation, *flags, openssl=None):
+        args = [sys.executable, SCRIPT]
+        openssl = openssl or (OPENSSL if not HAS_CRYPTO else None)
+        if openssl:
+            args.extend(["--openssl", openssl])
+        env = dict(os.environ)
+        env.pop("OPENSSL", None)
+        return subprocess.run(args + [operation, "--base", self.base, *flags],
+                              capture_output=True, text=True, env=env)
 
-    def create(self):
+    def create(self, openssl=None):
         return self.cmd("create", "--target", self.target, "--signing-key", self.key,
-                        "--output", self.patch)
+                        "--output", self.patch, openssl=openssl)
 
-    def apply(self, key=None):
+    def apply(self, key=None, openssl=None):
         return self.cmd("apply", "--patch", self.patch, "--trusted-key", key or self.pub,
-                        "--output", self.restored)
+                        "--output", self.restored, openssl=openssl)
 
     def test_shifted_bytes_roundtrip_and_real_savings(self):
         result = self.create()
@@ -79,8 +105,7 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(0, self.create().returncode)
         other = self.pub.with_stem("other")
         k = self.key.with_stem("other-private")
-        subprocess.run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-out", k], check=True)
-        subprocess.run([OPENSSL, "pkey", "-in", k, "-pubout", "-out", other], check=True)
+        create_key_pair(k, other)
         self.assertEqual(2, self.apply(other).returncode)
         self.assertFalse(self.restored.exists())
         with self.patch.open("r+b") as p:
@@ -97,16 +122,16 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(2, self.apply().returncode)
         self.assertEqual(b"leave this file alone", self.restored.read_bytes())
 
-    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "Optional cryptography backend")
+    @unittest.skipUnless(HAS_CRYPTO and OPENSSL, "Requires independent cryptography and OpenSSL backends")
     def test_bundled_crypto_and_openssl_interoperate(self):
-        self.assertEqual(0, self.create().returncode)
+        self.assertEqual(0, self.create(openssl=OPENSSL).returncode)
         import delta
         delta.apply_patch(self.base, self.patch, self.pub, self.restored)
         self.assertEqual(self.target.read_bytes(), self.restored.read_bytes())
         self.patch.unlink()
         self.restored.unlink()
         delta.make_delta(self.base, self.target, self.key, self.patch, None)
-        self.assertEqual(0, self.apply().returncode)
+        self.assertEqual(0, self.apply(openssl=OPENSSL).returncode)
         self.assertEqual(self.target.read_bytes(), self.restored.read_bytes())
 
     def test_large_patch_not_published(self):

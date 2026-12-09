@@ -1,3 +1,5 @@
+> **当前仓库是非官方诊断分支。** 功能、隐私说明和发布流程见 [Clash Verge Diagnostics](README.diagnostics.md)。
+
 <h1 align="center">
   <img src="./src-tauri/icons/icon.png" alt="Clash" width="128" />
   <br>
