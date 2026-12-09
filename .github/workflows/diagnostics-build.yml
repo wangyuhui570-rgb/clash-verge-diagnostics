@@ -65,7 +65,9 @@ jobs:
         run: pnpm prebuild ${{ matrix.target }}
       - name: Test native diagnostics
         if: runner.os == 'macOS'
-        run: cargo test --release --locked -p clash-verge --lib private_diagnostics
+        run: |
+          pnpm web:build
+          cargo test --release --locked -p clash-verge --lib private_diagnostics
       - name: Build test installer; no updater or signing keys
         run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config build-support/diagnostics.tauri.json
       - name: Upload test installer
