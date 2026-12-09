@@ -2,7 +2,7 @@
   "privateDiagnostics": {
     "title": "Private connection diagnostics",
     "description": "Choose a private folder synced by Google Drive for desktop or another sync app, then turn on export. Clash Verge only writes a local file; check your sync app to confirm upload. Choose a new folder to pause collection and require enablement again.",
-    "privacy": "Observations only, not raw logs: supported service domains, executable names, and routing decisions. Other hosts are redacted, and very short or failed connections may be missed. One rolling file per device, with up to 1,500 rows from the last 24 hours while enabled. Disabling stops new writes; existing files stay in your folder.",
+    "privacy": "Observations only, not raw logs: supported service domains, executable names, and routing decisions. Other hosts are redacted, and supported connection failures are recorded as error categories, not raw errors. Very short connections and other failures may be missed. One rolling file per device, with up to 1,500 rows from the last 24 hours while enabled. Disabling stops new writes; existing files stay in your folder.",
     "choose": "Choose folder",
     "noFolder": "No folder selected",
     "status": {

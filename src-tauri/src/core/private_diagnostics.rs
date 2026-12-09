@@ -7,18 +7,26 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::{LazyLock, OnceLock},
+    sync::{
+        LazyLock, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt as _;
-use tauri_plugin_mihomo::{MihomoExt as _, models::Connection};
-use tokio::sync::Mutex;
+use tauri_plugin_mihomo::{
+    MihomoExt as _,
+    models::{Connection, LogLevel, WsConnectionId},
+};
+use tokio::sync::{Mutex, mpsc};
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 const EXPORT_EVERY: Duration = Duration::from_secs(60);
 const MAX_ROWS: usize = 1500;
 const MAX_ACTIVE: usize = 4096;
+const FAILURES_BUFFER: usize = 128;
+const LOG_RECONNECT_EVERY: Duration = Duration::from_secs(12);
 const RETENTION_HOURS: i64 = 24;
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +93,7 @@ struct LogRow {
     rule_category: Option<&'static str>,
     outbound: &'static str,
     route_id: Option<String>,
+    outcome: &'static str,
 }
 
 #[derive(Default)]
@@ -123,6 +132,7 @@ impl Runtime {
     }
 
     fn reset_observations(&mut self) {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
         self.previous.clear();
         self.primed = false;
         self.rows.clear();
@@ -140,11 +150,8 @@ impl Runtime {
             }
             let is_new = self.primed && !self.previous.contains(&c.id);
             if is_new && current.insert(c.id.clone()) {
-                if self.rows.len() >= MAX_ROWS {
-                    self.rows.pop_front();
-                }
-                self.rows.push_back(sanitize(&c, &self.settings.device, now));
-                self.pending = true;
+                let row = sanitize(&c, &self.settings.device, now);
+                self.push_row(row);
             } else {
                 current.insert(c.id);
             }
@@ -153,9 +160,17 @@ impl Runtime {
         self.primed = true;
     }
 
+    fn push_row(&mut self, row: LogRow) {
+        if self.rows.len() >= MAX_ROWS {
+            self.rows.pop_front();
+        }
+        self.rows.push_back(row);
+        self.pending = true;
+    }
+
     fn export(&mut self, now: DateTime<Utc>) {
         let cutoff = now - ChronoDuration::hours(RETENTION_HOURS);
-        if self.rows.front().is_some_and(|r| r.timestamp < cutoff) {
+        if self.rows.iter().any(|r| r.timestamp < cutoff) {
             self.rows.retain(|r| r.timestamp >= cutoff);
             self.pending = true;
         }
@@ -255,8 +270,8 @@ fn safe_process(path: &str) -> Option<String> {
     .then(|| leaf.to_owned())
 }
 
-fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> LogRow {
-    let rule = match connection.rule.to_ascii_lowercase().as_str() {
+fn safe_rule(value: &str) -> &'static str {
+    match value.to_ascii_lowercase().as_str() {
         "geosite" => "GeoSite",
         "geoip" => "GeoIP",
         "domain" => "Domain",
@@ -270,8 +285,11 @@ fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> 
         "or" => "Or",
         "match" => "Match",
         _ => "Other",
-    };
-    let rule_category = match connection.rule_payload.to_ascii_lowercase().as_str() {
+    }
+}
+
+fn safe_rule_category(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
         "cn" => Some("cn"),
         "steam" => Some("steam"),
         "steam@cn" => Some("steam@cn"),
@@ -281,7 +299,10 @@ fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> 
         "geolocation-!cn" => Some("geolocation-!cn"),
         "private" => Some("private"),
         _ => None,
-    };
+    }
+}
+
+fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> LogRow {
     let outbound = if connection.chains.is_empty() {
         "unknown"
     } else if connection
@@ -314,12 +335,81 @@ fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> 
         host: safe_host(&connection.metadata.host),
         process: safe_process(&connection.metadata.process).or_else(|| safe_process(&connection.metadata.process_path)),
         network,
-        rule,
-        rule_category,
+        rule: safe_rule(&connection.rule),
+        rule_category: safe_rule_category(&connection.rule_payload),
         outbound,
         route_id,
+        outcome: "observed",
     }
 }
+
+#[derive(Deserialize)]
+struct MihomoLog<'a> {
+    #[serde(rename = "type")]
+    level: &'a str,
+    payload: std::borrow::Cow<'a, str>,
+}
+
+fn sanitize_failure(frame: &[u8], timestamp: DateTime<Utc>) -> Option<LogRow> {
+    if frame.len() > 8192 {
+        return None;
+    }
+    let event: MihomoLog<'_> = serde_json::from_slice(frame).ok()?;
+    if event.level != "warning" {
+        return None;
+    }
+    let (network, message) = event.payload.split_once("] dial ")?;
+    let network = match network {
+        "[TCP" => "tcp",
+        "[UDP" => "udp",
+        _ => return None,
+    };
+    let (prefix, remote) = message.split_once(" --> ")?;
+    let (endpoint, error) = remote.split_once(" error: ")?;
+    let (host, port) = endpoint.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    let (route, matched, source) = if let Some((route, middle)) = prefix.split_once(" (match ") {
+        let (matched, source) = middle.split_once(") ")?;
+        (route, matched, source)
+    } else {
+        let (route, source) = prefix.rsplit_once(' ')?;
+        (route, "", source)
+    };
+    let process = source
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('('))
+        .and_then(|(_, leaf)| safe_process(leaf));
+    let (rule, payload) = matched.split_once('/').unwrap_or((matched, ""));
+    let outbound = match route {
+        "DIRECT" => "direct",
+        "REJECT" | "REJECT-DROP" => "reject",
+        _ => "proxy",
+    };
+    let outcome = if error.contains("reject loopback connection") {
+        "loopbackRejected"
+    } else if error.contains("timeout") || error.contains("deadline exceeded") {
+        "timeout"
+    } else if error.contains("couldn't find ip") || error.contains("resolve") || error.contains("no such host") {
+        "dnsFailure"
+    } else if error.contains("refused") {
+        "connectionRefused"
+    } else {
+        "dialFailed"
+    };
+    Some(LogRow {
+        timestamp,
+        host: safe_host(host),
+        process,
+        network,
+        rule: safe_rule(rule),
+        rule_category: safe_rule_category(payload),
+        outbound,
+        route_id: None,
+        outcome,
+    })
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(|| {
     Mutex::new(Runtime {
@@ -334,14 +424,48 @@ pub fn start(app: AppHandle) {
         tauri::async_runtime::spawn(async move {
             let mut clock = tokio::time::interval(SAMPLE_EVERY);
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut stream: Option<(u64, WsConnectionId, mpsc::Receiver<LogRow>)> = None;
+            let mut last_connect: Option<Instant> = None;
             loop {
                 clock.tick().await;
                 if Handle::global().is_exiting() {
-                    return;
+                    continue;
                 }
                 let mut state = RUNTIME.lock().await;
+                let generation = GENERATION.load(Ordering::Acquire);
+                if stream.as_ref().is_some_and(|(epoch, _, _)| *epoch != generation) {
+                    if let Some((_, id, _)) = stream.take() {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), app.mihomo().disconnect(id, Some(100))).await;
+                    }
+                    last_connect = None;
+                }
                 if !state.settings.enabled {
                     continue;
+                }
+                if let Some((_, _, incoming)) = stream.as_mut() {
+                    for _ in 0..FAILURES_BUFFER {
+                        let Ok(row) = incoming.try_recv() else {
+                            break;
+                        };
+                        state.push_row(row);
+                    }
+                    if incoming.is_closed() {
+                        stream = None;
+                    }
+                }
+                if stream.is_none() && last_connect.is_none_or(|last| last.elapsed() >= LOG_RECONNECT_EVERY) {
+                    last_connect = Some(Instant::now());
+                    let (send, incoming) = mpsc::channel(FAILURES_BUFFER);
+                    let subscribe = app.mihomo().ws_logs(LogLevel::WARNING, move |frame| {
+                        if generation == GENERATION.load(Ordering::Acquire)
+                            && let Some(row) = sanitize_failure(&frame, Utc::now())
+                        {
+                            let _ = send.try_send(row);
+                        }
+                    });
+                    if let Ok(Ok(id)) = tokio::time::timeout(Duration::from_millis(1200), subscribe).await {
+                        stream = Some((generation, id, incoming));
+                    }
                 }
                 let now = Utc::now();
                 match tokio::time::timeout(Duration::from_millis(1200), app.mihomo().get_connections()).await {
@@ -430,7 +554,7 @@ pub async fn set_private_diagnostics_enabled(enabled: bool) -> Result<PrivateDia
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_host, safe_process, sanitize};
+    use super::{safe_host, safe_process, sanitize, sanitize_failure};
     use chrono::Utc;
     use tauri_plugin_mihomo::models::Connection;
 
@@ -453,5 +577,21 @@ mod tests {
         assert!(!wire.contains("private subscription label"));
         assert!(!wire.contains("private rule data"));
         assert_eq!(row.outbound, "proxy");
+    }
+
+    #[test]
+    fn extracts_connection_failures_without_exporting_raw_logs() {
+        let warning = br#"{"type":"warning","payload":"[TCP] dial DIRECT (match GeoSite/steam@cn) [fd00::1]:53123(steam.exe) --> images.steamusercontent.com:443 error: reject loopback connection to a.private.test?secret=token"}"#;
+        let row = sanitize_failure(warning, Utc::now()).unwrap();
+        assert_eq!(row.host, "images.steamusercontent.com");
+        assert_eq!(row.process.as_deref(), Some("steam.exe"));
+        assert_eq!(row.rule_category, Some("steam@cn"));
+        assert_eq!(row.outbound, "direct");
+        assert_eq!(row.outcome, "loopbackRejected");
+        let wire = serde_json::to_string(&row).unwrap();
+        for forbidden in ["fd00", "53123", "private.test", "secret", "token", "payload"] {
+            assert!(!wire.contains(forbidden));
+        }
+        assert!(sanitize_failure(br#"{"type":"warning","payload":"secret raw text"}"#, Utc::now()).is_none());
     }
 }
