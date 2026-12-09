@@ -226,6 +226,17 @@ export const commands = {
     __TAURI_INVOKE<UnlockItem[]>('check_media_unlock', { onComplete }),
   checkMediaUnlockItem: (name: string) =>
     __TAURI_INVOKE<UnlockItem>('check_media_unlock_item', { name }),
+  getPrivateDiagnosticsStatus: () =>
+    __TAURI_INVOKE<PrivateDiagnosticsStatus>('get_private_diagnostics_status'),
+  choosePrivateDiagnosticsFolder: () =>
+    __TAURI_INVOKE<PrivateDiagnosticsStatus>(
+      'choose_private_diagnostics_folder',
+    ),
+  setPrivateDiagnosticsEnabled: (enabled: boolean) =>
+    __TAURI_INVOKE<PrivateDiagnosticsStatus>(
+      'set_private_diagnostics_enabled',
+      { enabled },
+    ),
 }
 
 /* Types */
@@ -725,6 +736,14 @@ export type PrfOption_Serialize = {
 export type PrfSelected = {
   name?: string | null
   now?: string | null
+}
+
+export type PrivateDiagnosticsStatus = {
+  enabled: boolean
+  folder: string | null
+  file_name: string | null
+  last_export: string | null
+  status: string
 }
 
 export type ProfileCreate = ProfileCreate_Serialize | ProfileCreate_Deserialize

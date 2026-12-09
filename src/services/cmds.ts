@@ -501,3 +501,12 @@ export async function checkMediaUnlock(onComplete: Channel<UnlockItem>) {
 export async function checkMediaUnlockItem(name: string) {
   return commands.checkMediaUnlockItem(name)
 }
+
+export const getPrivateDiagnosticsStatus = () =>
+  commands.getPrivateDiagnosticsStatus()
+
+export const choosePrivateDiagnosticsFolder = () =>
+  commands.choosePrivateDiagnosticsFolder()
+
+export const setPrivateDiagnosticsEnabled = (enabled: boolean) =>
+  commands.setPrivateDiagnosticsEnabled(enabled)

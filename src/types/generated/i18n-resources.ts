@@ -1251,6 +1251,21 @@ export interface TranslationResources {
         actionsGroupLabel: string
         title: string
       }
+      privateDiagnostics: {
+        choose: string
+        description: string
+        noFolder: string
+        privacy: string
+        status: {
+          coreUnavailable: string
+          off: string
+          sampling: string
+          saved: string
+          waiting: string
+          writeError: string
+        }
+        title: string
+      }
       sections: {
         appearance: {
           dark: string
@@ -1589,6 +1604,7 @@ export interface TranslationResources {
           noDisney: string
           originalsOnly: string
           pending: string
+          risky: string
           unsupportedRegion: string
           yes: string
         }

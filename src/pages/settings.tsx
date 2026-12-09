@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 
 import { BasePage } from '@/components/base'
 import SettingClash from '@/components/setting/setting-clash'
+import SettingPrivateDiagnostics from '@/components/setting/setting-private-diagnostics'
 import SettingSystem from '@/components/setting/setting-system'
 import SettingVergeAdvanced from '@/components/setting/setting-verge-advanced'
 import SettingVergeBasic from '@/components/setting/setting-verge-basic'
@@ -111,6 +112,11 @@ const SettingPage = () => {
             }}
           >
             <SettingVergeAdvanced onError={onError} />
+          </Box>
+        </Grid>
+        <Grid size={{ xs: 6, md: 12 }}>
+          <Box sx={{ borderRadius: 2, backgroundColor: 'background.paper' }}>
+            <SettingPrivateDiagnostics />
           </Box>
         </Grid>
       </Grid>

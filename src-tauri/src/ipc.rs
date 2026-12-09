@@ -96,6 +96,9 @@ pub fn builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::get_unlock_items,
             cmd::check_media_unlock,
             cmd::check_media_unlock_item,
+            crate::core::private_diagnostics::get_private_diagnostics_status,
+            crate::core::private_diagnostics::choose_private_diagnostics_folder,
+            crate::core::private_diagnostics::set_private_diagnostics_enabled,
         ])
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
         .dangerously_cast_bigints_to_number()

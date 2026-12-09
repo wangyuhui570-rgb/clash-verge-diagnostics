@@ -10,6 +10,7 @@ pub mod manager;
 pub mod network_watch;
 pub mod notify;
 pub(crate) mod owner_identity;
+pub mod private_diagnostics;
 pub mod proxy_control;
 pub mod proxy_view;
 pub mod runstate;
