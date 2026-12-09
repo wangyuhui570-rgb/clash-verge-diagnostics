@@ -1,0 +1,6 @@
+body { width: 290px; margin: 16px; font: 14px/1.5 system-ui, sans-serif; color: CanvasText; background: Canvas; color-scheme: light dark; }
+h1 { font-size: 18px; margin: 0 0 8px; }
+p { margin: 0 0 12px; }
+button { margin-right: 8px; }
+#status { margin-top: 12px; }
+#preview { margin: 0; padding-left: 21px; }

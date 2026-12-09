@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>图片网络耗时</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>图片网络耗时</h1>
+  <p>只在你点击时读取当前页已有的图片计时记录。只保存脱敏结果，不上传。</p>
+  <button id="collect" type="button">读取当前页</button>
+  <a id="save" hidden>保存 JSONL</a>
+  <p id="status" role="status">先打开或刷新需要检查的页面。</p>
+  <ul id="preview" aria-label="最慢的样本"></ul>
+</body>
+</html>

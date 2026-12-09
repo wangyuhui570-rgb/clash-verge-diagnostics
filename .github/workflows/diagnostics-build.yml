@@ -49,6 +49,7 @@ jobs:
         run: |
           pnpm typecheck
           pnpm test
+          node --test tools/browser-image-timing/probe.test.mjs
       - name: Set up the delta helper toolchain
         uses: actions/setup-python@v6
         with:
@@ -62,6 +63,9 @@ jobs:
         run: python build-support/build-delta-helper.py
       - name: Prepare platform resources
         run: pnpm prebuild ${{ matrix.target }}
+      - name: Test native diagnostics
+        if: runner.os == 'macOS'
+        run: cargo test --release --locked -p clash-verge --lib private_diagnostics
       - name: Build test installer; no updater or signing keys
         run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config build-support/diagnostics.tauri.json
       - name: Upload test installer

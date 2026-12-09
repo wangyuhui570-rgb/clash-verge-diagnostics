@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Clash Verge Diagnostics – Image Timing",
+  "version": "0.1.0",
+  "description": "Export sanitized image fetch timings from the active tab on demand.",
+  "permissions": ["activeTab", "scripting"],
+  "action": { "default_popup": "popup.html", "default_title": "图片网络耗时" }
+}

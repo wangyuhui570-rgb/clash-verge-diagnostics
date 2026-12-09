@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -25,6 +25,9 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 const EXPORT_EVERY: Duration = Duration::from_secs(60);
 const MAX_ROWS: usize = 1500;
 const MAX_ACTIVE: usize = 4096;
+const TRANSFER_REPORT_EVERY: Duration = Duration::from_secs(15);
+const TRANSFER_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const TRANSFER_MAX_INTERVAL: Duration = Duration::from_secs(10);
 const FAILURES_BUFFER: usize = 128;
 const LOG_RECONNECT_EVERY: Duration = Duration::from_secs(12);
 const RETENTION_HOURS: i64 = 24;
@@ -94,12 +97,106 @@ struct LogRow {
     outbound: &'static str,
     route_id: Option<String>,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer: Option<TransferSample>,
+}
+
+#[derive(Serialize)]
+struct TransferSample {
+    window_ms: u64,
+    intervals: u32,
+    downloaded_bytes: u64,
+    uploaded_bytes: u64,
+    peak_download_bytes_per_second: u64,
+    peak_upload_bytes_per_second: u64,
+    connection_age_ms: Option<u64>,
+}
+
+struct FlowWindow {
+    tracked: bool,
+    last_at: Instant,
+    started_at: Instant,
+    last_report: Option<Instant>,
+    download: u64,
+    upload: u64,
+    peak_down: u64,
+    peak_up: u64,
+    intervals: u32,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn bytes_per_second(bytes: u64, window: Duration) -> u64 {
+    (u128::from(bytes) * 1_000_000_000 / window.as_nanos().max(1)).min(u128::from(u64::MAX)) as u64
+}
+
+impl FlowWindow {
+    fn new(at: Instant, download: u64, upload: u64, tracked: bool) -> Self {
+        Self {
+            tracked,
+            last_at: at,
+            started_at: at,
+            last_report: None,
+            download,
+            upload,
+            peak_down: 0,
+            peak_up: 0,
+            intervals: 0,
+        }
+    }
+
+    fn observe(&mut self, at: Instant, download: u64, upload: u64, age: Option<u64>) -> Option<TransferSample> {
+        // Use elapsed monotonic time, not the nominal poll interval, and treat a
+        // gap/counter reset as unknown, never as a large burst.
+        let dt = at.saturating_duration_since(self.last_at);
+        if dt < TRANSFER_MIN_INTERVAL {
+            return None;
+        }
+        let down = download.checked_sub(self.download);
+        let up = upload.checked_sub(self.upload);
+        self.last_at = at;
+        self.download = download;
+        self.upload = upload;
+        let (Some(down), Some(up)) = (down, up) else {
+            *self = Self::new(at, download, upload, self.tracked);
+            return None;
+        };
+        if dt > TRANSFER_MAX_INTERVAL {
+            *self = Self::new(at, download, upload, self.tracked);
+            return None;
+        }
+        self.intervals = self.intervals.saturating_add(1);
+        self.peak_down = self.peak_down.max(bytes_per_second(down, dt));
+        self.peak_up = self.peak_up.max(bytes_per_second(up, dt));
+        if (self.peak_down == 0 && self.peak_up == 0)
+            || self.last_report.is_some_and(|last| at.saturating_duration_since(last) < TRANSFER_REPORT_EVERY)
+        {
+            return None;
+        }
+        let result = TransferSample {
+            window_ms: duration_ms(at.saturating_duration_since(self.started_at)),
+            intervals: self.intervals,
+            downloaded_bytes: download,
+            uploaded_bytes: upload,
+            peak_download_bytes_per_second: self.peak_down,
+            peak_upload_bytes_per_second: self.peak_up,
+            connection_age_ms: age,
+        };
+        self.last_report = Some(at);
+        self.started_at = at;
+        self.intervals = 0;
+        self.peak_down = 0;
+        self.peak_up = 0;
+        Some(result)
+    }
 }
 
 #[derive(Default)]
 struct Runtime {
     settings: Settings,
-    previous: HashSet<String>,
+    previous: HashMap<String, FlowWindow>,
     primed: bool,
     rows: VecDeque<LogRow>,
     pending: bool,
@@ -143,18 +240,33 @@ impl Runtime {
     }
 
     fn ingest(&mut self, snapshot: Vec<Connection>, now: DateTime<Utc>) {
-        let mut current = HashSet::new();
+        let sample_at = Instant::now();
+        let mut current = HashMap::new();
         for c in snapshot.into_iter().take(MAX_ACTIVE) {
-            if c.id.is_empty() || c.id.len() > 96 {
+            if c.id.is_empty() || c.id.len() > 96 || current.contains_key(&c.id) {
                 continue;
             }
-            let is_new = self.primed && !self.previous.contains(&c.id);
-            if is_new && current.insert(c.id.clone()) {
-                let row = sanitize(&c, &self.settings.device, now);
-                self.push_row(row);
+            let counter = if let Some(mut counter) = self.previous.remove(&c.id) {
+                if counter.tracked {
+                    let age = DateTime::parse_from_rfc3339(&c.start).ok().and_then(|started| {
+                        u64::try_from(now.signed_duration_since(started.with_timezone(&Utc)).num_milliseconds()).ok()
+                    });
+                    if let Some(transfer) = counter.observe(sample_at, c.download, c.upload, age) {
+                        let mut row = sanitize(&c, &self.settings.device, now);
+                        row.outcome = "transferSample";
+                        row.transfer = Some(transfer);
+                        self.push_row(row);
+                    }
+                }
+                counter
             } else {
-                current.insert(c.id);
-            }
+                if self.primed {
+                    let row = sanitize(&c, &self.settings.device, now);
+                    self.push_row(row);
+                }
+                FlowWindow::new(sample_at, c.download, c.upload, self.primed)
+            };
+            current.insert(c.id, counter);
         }
         self.previous = current;
         self.primed = true;
@@ -340,6 +452,7 @@ fn sanitize(connection: &Connection, device: &str, timestamp: DateTime<Utc>) -> 
         outbound,
         route_id,
         outcome: "observed",
+        transfer: None,
     }
 }
 
@@ -406,6 +519,7 @@ fn sanitize_failure(frame: &[u8], timestamp: DateTime<Utc>) -> Option<LogRow> {
         outbound,
         route_id: None,
         outcome,
+        transfer: None,
     })
 }
 
@@ -554,7 +668,28 @@ pub async fn set_private_diagnostics_enabled(enabled: bool) -> Result<PrivateDia
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_host, safe_process, sanitize, sanitize_failure};
+    use super::{FlowWindow, safe_host, safe_process, sanitize, sanitize_failure};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn transfer_uses_actual_intervals_and_never_infers_through_a_gap() {
+        let t0 = Instant::now();
+        let mut flow = FlowWindow::new(t0, 800, 0, true);
+        let first = flow.observe(t0 + Duration::from_millis(2500), 5800, 1250, Some(3000)).unwrap();
+        assert_eq!(first.peak_download_bytes_per_second, 2000);
+        assert_eq!(first.peak_upload_bytes_per_second, 500);
+        assert_eq!(first.window_ms, 2500);
+        assert_eq!(first.intervals, 1);
+        assert_eq!(first.downloaded_bytes, 5800);
+        assert_eq!(first.connection_age_ms, Some(3000));
+        assert!(flow.observe(t0 + Duration::from_secs(4), 9900, 1300, None).is_none());
+        assert!(flow.observe(t0 + Duration::from_secs(40), 50_000, 9000, None).is_none());
+        assert!(flow.observe(t0 + Duration::from_secs(42), 50, 12, None).is_none());
+        let after_reset = flow.observe(t0 + Duration::from_secs(44), 150, 16, None).unwrap();
+        assert_eq!(after_reset.peak_download_bytes_per_second, 50);
+        assert_eq!(after_reset.intervals, 1);
+        assert!(after_reset.connection_age_ms.is_none());
+    }
     use chrono::Utc;
     use tauri_plugin_mihomo::models::Connection;
 
