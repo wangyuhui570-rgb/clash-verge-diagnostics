@@ -38,13 +38,27 @@ jobs:
           channel: stable
           flutter-version: '3.50.1'
           cache: true
+      - name: Install Android SDK platform
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$manager" ]]; then
+            mkdir -p "$sdk/cmdline-tools"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/android-cmdline.zip" https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+            unzip -q "$RUNNER_TEMP/android-cmdline.zip" -d "$RUNNER_TEMP/android-cmdline"
+            mv "$RUNNER_TEMP/android-cmdline/cmdline-tools" "$sdk/cmdline-tools/latest"
+          fi
+          "$manager" --sdk_root="$sdk" --licenses < <(yes) >/dev/null
+          "$manager" --sdk_root="$sdk" "platforms;android-37" "build-tools;37.0.0"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
       - uses: nttld/setup-ndk@v1
         id: ndk
         with:
           ndk-version: r28c
           link-to-sdk: true
-      - name: Install Android SDK platform
-        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
       - name: Dependencies and TLS roots
         run: |
           flutter pub get
