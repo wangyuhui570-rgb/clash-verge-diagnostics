@@ -1,0 +1,89 @@
+name: Android diagnostics APK
+on:
+  push:
+    branches: [android-diagnostics]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      DIAGNOSTICS_UNSIGNED_CI: '1'
+      BASE_VERSION_CODE: '2026121001'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+          cache-dependency-path: |
+            core/go.sum
+            core/Clash.Meta/go.sum
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+      - name: Install Android SDK platform
+        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+      - name: Dependencies and TLS roots
+        run: |
+          flutter pub get
+          flutter gen-l10n
+          bundle=core/Clash.Meta/component/ca/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" https://curl.se/ca/cacert-2026-09-25.pem
+          echo "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505  $bundle" | sha256sum -c -
+      - name: Build two unsigned arm64 APKs for offline signing and delta test
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          mkdir -p android-artifacts
+          for offset in 0 1; do
+            version_code=$((BASE_VERSION_CODE + offset))
+            version_name="0.9.5-diagnostics.$((offset + 1))"
+            flutter build apk --release --split-per-abi --target-platform android-arm64 --build-name="$version_name" --build-number="$version_code"
+            apk="$(find build/app/outputs/flutter-apk -maxdepth 1 -name 'app-arm64-v8a-release*.apk' -type f -print -quit)"
+            test -n "$apk"
+            cp "$apk" "android-artifacts/FlClash-Diagnostics-${version_code}-arm64-unsigned.apk"
+          done
+          cd android-artifacts
+          sha256sum *.apk > SHA256SUMS-UNSIGNED
+      - name: Test native APK patch verification
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        working-directory: android
+        run: ./gradlew :app:testReleaseUnitTest -Ptarget-platform=android-arm64 --tests '*DeltaFormatTest'
+      - name: Test Android diagnostic report and update channel
+        shell: bash
+        run: |
+          cp pubspec.yaml /tmp/flclash-pubspec.yaml
+          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+          flutter test test/features/diagnostics test/features/delta_update
+          mv /tmp/flclash-pubspec.yaml pubspec.yaml
+      - name: Test the APK patch generator
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tool/android_delta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-diagnostics-arm64-unsigned
+          path: android-artifacts/
+          compression-level: 0
+          if-no-files-found: error
