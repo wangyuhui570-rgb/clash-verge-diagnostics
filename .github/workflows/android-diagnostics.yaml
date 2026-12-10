@@ -85,7 +85,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         working-directory: android
-        run: ./gradlew :app:testReleaseUnitTest -Ptarget-platform=android-arm64 --tests '*DeltaFormatTest'
+        run: ./gradlew :app:testDebugUnitTest -Ptarget-platform=android-arm64 --tests '*DeltaFormatTest'
       - name: Test Android diagnostic report and update channel
         shell: bash
         run: |
